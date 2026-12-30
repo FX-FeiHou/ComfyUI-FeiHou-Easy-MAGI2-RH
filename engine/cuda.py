@@ -17,6 +17,9 @@ def _library(names: list[str]) -> ctypes.CDLL:
     for name in names:
         for path in (*(str(f / name) for f in folders if (f / name).is_file()), name):
             try:
+                if name.startswith("libnvrtc.so"):  # 它编译时按名字找这个库，不会看自己所在的文件夹
+                    for extra in Path(path).parent.glob("libnvrtc-builtins.so.*") if "/" in path else ():
+                        ctypes.CDLL(str(extra), mode=ctypes.RTLD_GLOBAL)
                 return ctypes.CDLL(path)
             except OSError:
                 continue

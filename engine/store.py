@@ -62,7 +62,7 @@ class Layer:
 
     def __init__(self, store: "Store", index: int, host: torch.Tensor | None, resident: dict | None):
         self._store, self._group, self._index = store, store.groups[index], index
-        self._host, self._resident, self._books = host, resident, {}
+        self._host, self._resident, self._books, self._held = host, resident, {}, []
 
     def _tensor(self, name: str, rows=None) -> torch.Tensor:
         if self._resident is not None:
@@ -88,8 +88,11 @@ class Layer:
             return codec.make_weight(self._tensor(name if self.has(name) else f"{name}.weight", rows))
         if packed.book and name not in self._books:
             book = self._tensor(packed.book) if self.has(packed.book) else self._store.shared[packed.book]
+            self._held.append(book)  # 传输流还没读完，现在释放的话主流可能马上改写这块显存
             with self._store.side():  # 码表刚发起上传，要在同一条流上接着算
                 self._books[name] = codec.FORMATS[packed.kind].book(book)
+            if self._store.cuda and self._books[name] is not book:  # 在传输流上分配、主流上使用：释放时要等主流用完
+                self._books[name].record_stream(torch.cuda.current_stream(self._store.device))
         loaded, parts = {} if loaded is None else loaded, {}
         for what, part in packed.parts.items():
             if part.key not in loaded:
@@ -148,6 +151,10 @@ class Store:
 
     def _gather(self, pieces: list[torch.Tensor], non_blocking: bool) -> torch.Tensor:
         out, at = torch.empty(sum(p.numel() for p in pieces), dtype=torch.uint8, device=self.device), 0
+        if non_blocking and self.cuda:
+            # 必须在分配之后等：cudaMallocAsync（ComfyUI 默认）的显存，要等主流执行到“分配”这一步才能用；
+            # 普通分配器给的可能是主流刚用完的旧显存，也要等主流读完
+            self._stream.wait_stream(torch.cuda.current_stream(self.device))
         with self.side() if non_blocking else contextlib.nullcontext():
             for piece in pieces:
                 out[at : at + piece.numel()].copy_(piece, non_blocking=non_blocking)
@@ -216,7 +223,7 @@ class Store:
         return _Use(self, i)
 
     def upload(self, pieces: list[torch.Tensor], dtype, shape) -> torch.Tensor:
-        # 在主流上分配、在传输流上写入；先等主流用完这块显存的旧内容
+        # 在主流上分配、在传输流上写入
         return self._gather(pieces, True).view(dtype).view(shape)
 
     def side(self):
@@ -226,7 +233,6 @@ class Store:
         """发起一批上传，立刻返回；用之前要经过 :meth:`ready`。"""
         if not self.cuda:
             return load(), None
-        self._stream.wait_stream(torch.cuda.current_stream(self.device))
         return load(), self._stream.record_event()
 
     def ready(self, handle):

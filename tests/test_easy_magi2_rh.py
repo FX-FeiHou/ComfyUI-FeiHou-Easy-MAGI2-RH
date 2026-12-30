@@ -14,6 +14,7 @@ import sys
 import tempfile
 import types
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -284,6 +285,13 @@ def tiny_model(folder: Path, experts=QTIP, dense=W4A8) -> Path:
     return folder
 
 
+class _Posix(type(Path())):
+    """在 Windows 上也用正斜杠写路径，好测 Linux 的分支。"""
+
+    def __str__(self):
+        return super().__str__().replace("\\", "/")
+
+
 class Codec(unittest.TestCase):
     """每种格式都和按定义写的慢速参考实现对比。"""
 
@@ -426,6 +434,19 @@ class Codec(unittest.TestCase):
                 plain = model._run_experts(x, ids, probs, rows, shape, budget).float()
                 self.assertLess(float((quick - plain).norm() / plain.norm()), 0.025)
 
+    def test_linux_compiler_finds_its_builtins(self):
+        cuda, opened = load("engine.cuda"), []
+        with tempfile.TemporaryDirectory() as folder:
+            lib = Path(folder, "site-packages/nvidia/cu13/lib")
+            lib.mkdir(parents=True)
+            for name in ("libnvrtc.so.13", "libnvrtc-builtins.so.13.0"):
+                (lib / name).touch()
+            with mock.patch.object(sys, "path", [str(Path(folder, "site-packages"))]), \
+                 mock.patch.object(cuda.ctypes, "CDLL", lambda path, **mode: opened.append((Path(path).name, bool(mode)))), \
+                 mock.patch.object(cuda, "Path", lambda *a: _Posix(*a)):
+                cuda._library(["libnvrtc.so.13"])
+        self.assertEqual(opened, [("libnvrtc-builtins.so.13.0", True), ("libnvrtc.so.13", False)])
+
     def test_rotation_is_its_own_inverse(self):
         x = torch.randn(3, 512)
         torch.testing.assert_close(codec.rotate(x), (x.view(3, 2, 256) @ hadamard()).view(3, 512))
@@ -499,6 +520,49 @@ class Engine(Folder):
         for tiers in (["ram"] * 4, ["disk"] * 4, ["disk", "vram", "ram", "disk"]):
             again = self.run_model(path, tiers, budget)
             self.assertTrue(torch.equal(video, again[0]) and torch.equal(audio, again[1]), tiers)
+
+    def test_upload_waits_for_its_own_allocation(self):
+        """顺序必须是 分配 → 传输流等主流 → 写入。先等再分配时，cudaMallocAsync 给的显存可能还没生效就被写。"""
+        weights = store.Store(tiny_model(self.root / "tiny"), ["disk"] * 4, "cpu")
+        self.addCleanup(weights.close)
+        events, empty = [], torch.empty
+        weights._stream = types.SimpleNamespace(wait_stream=lambda main: events.append(f"等{main}"))
+
+        @contextlib.contextmanager
+        def side():
+            events.append("写入")
+            yield
+
+        def allocate(*args, **kwargs):
+            events.append("分配")
+            return empty(*args, **kwargs)
+
+        with mock.patch.object(weights, "cuda", True), mock.patch.object(weights, "side", side), \
+             mock.patch.object(torch.cuda, "current_stream", lambda device=None: "主流"), mock.patch.object(torch, "empty", allocate):
+            made = weights.upload([torch.arange(4, dtype=torch.uint8), torch.arange(4, dtype=torch.uint8)], torch.uint8, (2, 4))
+        self.assertEqual(events, ["分配", "等主流", "写入"])
+        self.assertEqual(made.tolist(), [[0, 1, 2, 3]] * 2)
+
+    def test_raw_codebook_outlives_its_upload(self):
+        """码表展开在传输流上排队，原始码表要留到这一层用完，否则显存会被主流提前改写。"""
+        weights, books = store.Store(tiny_model(self.root / "tiny"), ["disk"] * 4, "cpu"), []
+        self.addCleanup(weights.close)
+        weights.load()
+        weights.begin(1)
+        upload = weights.upload
+
+        def watched(*args):
+            made = upload(*args)
+            if tuple(made.shape) == (1024, 2):
+                books.append(weakref.ref(made))
+            return made
+
+        with mock.patch.object(weights, "upload", watched):
+            with weights.layer(0):
+                pass
+            with weights.layer(1) as layer:
+                layer.experts(0, 2)
+                self.assertTrue(books and all(book() is not None for book in books))
 
     def test_lora_equals_merged_weights(self):
         """每种格式、每种线性层：加了 LoRA 的输出 = 把 LoRA 合并进完整权重再算。"""
