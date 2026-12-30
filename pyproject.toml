@@ -1,0 +1,13 @@
+[project]
+name = "comfyui-feihou-easy-magi2-rh"
+description = "RunningHub-only edition of FeiHou Easy MAGI-2: platform model and LoRA pickers, cloud media uploads. For local use, install ComfyUI-FeiHou-Easy-MAGI2."
+version = "1.0.1"
+license = { file = "LICENSE" }
+dependencies = ["imageio-ffmpeg"]
+
+[project.urls]
+Repository = "https://github.com/FX-FeiHou/ComfyUI-FeiHou-Easy-MAGI2-RH"
+
+[tool.comfy]
+PublisherId = "fx-feihou"
+DisplayName = "ComfyUI-FeiHou-Easy-MAGI2-RH"

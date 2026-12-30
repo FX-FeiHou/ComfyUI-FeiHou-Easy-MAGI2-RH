@@ -1,0 +1,131 @@
+{
+  "FeiHouEasyMAGI2RHLoader": {
+    "display_name": "FeiHou Easy MAGI-2 加载器（三级内存）· RH",
+    "inputs": {
+      "model": {
+        "name": "模型"
+      },
+      "text_encoder": {
+        "name": "文字编码器"
+      },
+      "video_vae": {
+        "name": "视频 VAE"
+      },
+      "audio_vae": {
+        "name": "音频 VAE"
+      },
+      "tier_mode": {
+        "name": "分层方式"
+      },
+      "vram_reserve_gb": {
+        "name": "额外预留显存（GB）"
+      },
+      "ram_reserve_gb": {
+        "name": "额外预留内存（GB）"
+      }
+    }
+  },
+  "FeiHouEasyMAGI2RHLora": {
+    "display_name": "FeiHou Easy MAGI-2 LoRA · RH",
+    "inputs": {
+      "lora": {
+        "name": "LoRA"
+      },
+      "strength": {
+        "name": "强度"
+      }
+    }
+  },
+  "FeiHouEasyMAGI2RHMedia": {
+    "display_name": "FeiHou Easy MAGI-2 媒体 · RH",
+    "inputs": {
+      "video_audio": {
+        "name": "参考视频的声音"
+      },
+      "image_1": {
+        "name": "图片 1"
+      },
+      "image_2": {
+        "name": "图片 2"
+      },
+      "image_3": {
+        "name": "图片 3"
+      },
+      "image_4": {
+        "name": "图片 4"
+      },
+      "image_5": {
+        "name": "图片 5"
+      },
+      "image_6": {
+        "name": "图片 6"
+      },
+      "image_7": {
+        "name": "图片 7"
+      },
+      "image_8": {
+        "name": "图片 8"
+      },
+      "image_9": {
+        "name": "图片 9"
+      },
+      "video_1": {
+        "name": "视频 1"
+      },
+      "video_1_audio": {
+        "name": "视频 1 的声音"
+      },
+      "video_2": {
+        "name": "视频 2"
+      },
+      "video_2_audio": {
+        "name": "视频 2 的声音"
+      },
+      "video_3": {
+        "name": "视频 3"
+      },
+      "video_3_audio": {
+        "name": "视频 3 的声音"
+      },
+      "audio_1": {
+        "name": "音频 1"
+      },
+      "audio_2": {
+        "name": "音频 2"
+      },
+      "audio_3": {
+        "name": "音频 3"
+      }
+    }
+  },
+  "FeiHouEasyMAGI2RH": {
+    "display_name": "FeiHou Easy MAGI-2 生成 · RH",
+    "inputs": {
+      "prompt": {
+        "name": "提示词"
+      },
+      "mode": {
+        "name": "生成方式"
+      },
+      "aspect": {
+        "name": "画面比例"
+      },
+      "resolution": {
+        "name": "分辨率"
+      },
+      "seconds": {
+        "name": "时长（秒）"
+      },
+      "fps": {
+        "name": "帧率"
+      },
+      "seed": {
+        "name": "种子"
+      }
+    }
+  },
+  "FeiHouEasyMAGI2RHOutput": {
+    "display_name": "FeiHou Easy MAGI-2 输出 · RH",
+    "inputs": {}
+  }
+}
