@@ -82,3 +82,29 @@ def load_vaes(video_vae_path, audio_vae_path, stats_path):
     from . import native
 
     return video_vae.VideoVAE(video_vae_path).vae, native.AudioVAE(audio_vae_path, stats_path)
+
+
+@torch.inference_mode()
+def enlarge(samples, scale: float, first_path, video_vae_path) -> dict:
+    """第一遍的结果 -> 第二遍的 latent。先还原成画面再放大：直接放大 latent 会撕裂人脸和细节。"""
+    from . import native
+
+    if not getattr(samples, "is_nested", False):
+        raise ValueError("latent 不是 MAGI-2 的音视频 latent：请接第一遍采样器的输出")
+    video, audio = samples.unbind()
+    height, width = (max(4, round(n * scale)) * 16 for n in video.shape[-2:])
+    vae = video_vae.VideoVAE(video_vae_path)
+    small = vae.vae.decode(video).flatten(0, 1)  # [帧, 高, 宽, 3]
+    check_cancelled()
+    big = torch.empty(small.shape[0], height, width, 3)
+    for i in range(0, small.shape[0], 8):
+        part = small[i : i + 8].to(device()).movedim(-1, 1).float()
+        part = torch.nn.functional.interpolate(part, size=(height, width), mode="bicubic", align_corners=False)
+        big[i : i + 8] = part.clamp_(0, 1).movedim(1, -1).cpu()
+    del small
+    video = vae.vae.encode(big).float().cpu()
+    del big
+    first = None if first_path is None else vae.encode(references.first_frame(first_path, width, height))
+    del vae
+    free_all()
+    return native.second_latent(video, audio.float().cpu(), first)

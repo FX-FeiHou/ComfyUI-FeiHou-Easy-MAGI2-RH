@@ -520,7 +520,7 @@ function updateMenu(textarea) {
     });
     box.append(...rows);
     document.body.append(box);
-    const rect = textarea.getBoundingClientRect();
+    const rect = placeInText(textarea, match.index);
     const below = rect.bottom + box.offsetHeight + 8 < innerHeight;
     box.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - box.offsetWidth - 8))}px`;
     box.style.top = `${below ? rect.bottom + 4 : Math.max(8, rect.top - box.offsetHeight - 4)}px`;
@@ -570,6 +570,32 @@ function makeThumb(item) {
     return media;
 }
 
+/** 提示词框的文字排版和位置，照着做一层就能和它逐字重合。 */
+function textLayout(textarea) {
+    const style = getComputedStyle(textarea);
+    const place = { left: textarea.offsetLeft, top: textarea.offsetTop, height: textarea.offsetHeight,
+        width: textarea.clientWidth + parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth) }; // 不含滚动条
+    return { place, look: Object.fromEntries(SAME_TEXT.map((name) => [name, style[name]])) };
+}
+
+function applyLayout(box, { place, look }) {
+    Object.assign(box.style, look);
+    for (const [name, value] of Object.entries(place)) box.style[name] = `${value}px`;
+}
+
+/** 第 index 个字在屏幕上的位置；滚出提示词框时取最近的边。 */
+function placeInText(textarea, index) {
+    const box = element("div", "fh-m2rh-layer"), mark = element("span", "", textarea.value.slice(index, index + 1));
+    applyLayout(box, textLayout(textarea));
+    box.append(textarea.value.slice(0, index), mark, `${textarea.value.slice(index + 1)}\u200b`);
+    textarea.after(box);
+    box.scrollTop = textarea.scrollTop;
+    const at = mark.getBoundingClientRect(), frame = textarea.getBoundingClientRect();
+    box.remove();
+    const inside = (y) => Math.max(frame.top, Math.min(y, frame.bottom));
+    return { left: at.left, top: inside(at.top), bottom: inside(at.bottom) };
+}
+
 function promptBoxes() {
     const nodes = (app.canvas?.graph || app.graph)?._nodes?.filter((n) => n.type === MAIN) || [];
     return nodes.flatMap((node) => {
@@ -595,15 +621,11 @@ function drawTags(textarea, node) {
         textarea.after(layer.box);
         layers.set(textarea, layer);
     }
-    const style = getComputedStyle(textarea);
-    const place = { left: textarea.offsetLeft, top: textarea.offsetTop, height: textarea.offsetHeight,
-        width: textarea.clientWidth + parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth) }; // 不含滚动条
-    const look = Object.fromEntries(SAME_TEXT.map((name) => [name, style[name]]));
-    const key = JSON.stringify([textarea.value, items, place, look]);
+    const layout = textLayout(textarea);
+    const key = JSON.stringify([textarea.value, items, layout]);
     if (key !== layer.key) {
         layer.key = key;
-        Object.assign(layer.box.style, look);
-        for (const [name, value] of Object.entries(place)) layer.box.style[name] = `${value}px`;
+        applyLayout(layer.box, layout);
         const thumbs = new Map(), parts = [];
         let at = 0;
         layer.tags = tags.map((tag, index) => {
@@ -802,6 +824,7 @@ app.registerExtension({
             "FeiHouEasyMAGI2RHLora",
             "FeiHouEasyMAGI2RHMedia",
             "FeiHouEasyMAGI2RHOutput",
+            "FeiHouEasyMAGI2RHSecond",
         ],
     },
     // RH change --end--

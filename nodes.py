@@ -17,6 +17,7 @@ MODE_AUTO, MODE_TEXT, MODE_FIRST, MODE_REFERENCE = "自动", "文生视频", "�
 MODES = [MODE_AUTO, MODE_TEXT, MODE_FIRST, MODE_REFERENCE]
 FOLLOW_IMAGE = "跟随第一张图"
 ASPECTS = {"16:9": 16 / 9, "9:16": 9 / 16, "1:1": 1.0, "4:3": 4 / 3, "3:4": 3 / 4, "21:9": 21 / 9, FOLLOW_IMAGE: None}
+FRAME_RATES = ("12.5", "15", "16", "20", "24", "25", "30")
 RESOLUTIONS = {"352P（最快）": 640 * 352, "480P": 832 * 480, "540P": 896 * 512, "720P（最慢）": 1280 * 720}
 
 
@@ -265,7 +266,7 @@ class FeiHouEasyMAGI2RH:
                 "aspect": (list(ASPECTS), {"default": "16:9", "tooltip": "画面的宽高比例。"}),
                 "resolution": (list(RESOLUTIONS), {"default": "352P（最快）", "tooltip": "越高越清晰，也越慢、越占显存。先用 352P 试效果，满意了再换高的。"}),
                 "seconds": ("FLOAT", {"default": 5.0, "min": 1.0, "max": 15.0, "step": 0.5, "tooltip": "视频多少秒，1 到 15。越长越慢、越占显存。"}),
-                "fps": (["12.5", "25"], {"default": "12.5", "tooltip": "每秒多少张画面。25 更流畅，但计算量约是 12.5 的两倍。"}),
+                "fps": (list(FRAME_RATES), {"default": "12.5", "tooltip": "每秒多少张画面。越高越流畅，计算量也按比例增加：25 约是 12.5 的两倍。官方只提供 12.5 和 25，其他帧率效果没有官方保证。"}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 2**63 - 1, "control_after_generate": True,
                                  "tooltip": "从输出节点的 noise 接到采样器。同样的种子和参数会得到同样的结果，想换一个结果就改种子。"}),
             },
@@ -303,7 +304,7 @@ class FeiHouEasyMAGI2RH:
 
         frames, sounds = sequence.latent_lengths(seconds, fps)
         context = {
-            "cond": cond, "refs": refs, "first_frame": first_latent, "grid": (frames, height // 16, width // 16),
+            "cond": cond, "refs": refs, "first_frame": first_latent, "first_path": first and first.path, "grid": (frames, height // 16, width // 16),
             "sounds": sounds, "seed": seed, "fps": fps, "vaes": vaes,
             "report": f"{width}x{height}，{seconds:g} 秒，{fps:g} 帧/秒，种子 {seed}\n实际提示词：{final_prompt}",
         }
@@ -349,12 +350,40 @@ class FeiHouEasyMAGI2RHOutput:
         return (positive, latent, Noise_RandomNoise(c["seed"]), *pipeline.load_vaes(*c["vaes"]), c["fps"], c["report"])
 
 
+
+class FeiHouEasyMAGI2RHSecond:
+    CATEGORY = CATEGORY
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
+    OUTPUT_TOOLTIPS = ("放大后的音视频 latent，接第二个采样器的 latent_image。声音第一遍已经完成，第二遍不会改动。",)
+    FUNCTION = "enlarge"
+    DESCRIPTION = "二次采样：把第一遍的小尺寸结果放大，交给第二个采样器补细节。第二遍用加速 LoRA 时 3 步，不用时 5 步。"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "magi2_context": (CONTEXT, {"tooltip": "接「FeiHou Easy MAGI-2 生成 · RH」的 magi2_context。"}),
+                "latent": ("LATENT", {"tooltip": "接第一个采样器的输出。"}),
+                "scale": ("FLOAT", {"default": 1.5, "min": 1.0, "max": 3.0, "step": 0.05,
+                                    "tooltip": "宽和高各放大几倍。352P 放大 1.5 倍是 960x528，480P 放大 1.5 倍是 1280x720。越大越清晰，也越慢、越占显存。"}),
+            }
+        }
+
+    def enlarge(self, magi2_context, latent, scale):
+        from .engine import pipeline
+
+        c = magi2_context
+        return (pipeline.enlarge(latent["samples"], float(scale), c["first_path"], c["vaes"][0]),)
+
+
 NODE_CLASS_MAPPINGS = {
     "FeiHouEasyMAGI2RHLoader": FeiHouEasyMAGI2RHLoader,
     "FeiHouEasyMAGI2RHLora": FeiHouEasyMAGI2RHLora,
     "FeiHouEasyMAGI2RHMedia": FeiHouEasyMAGI2RHMedia,
     "FeiHouEasyMAGI2RH": FeiHouEasyMAGI2RH,
     "FeiHouEasyMAGI2RHOutput": FeiHouEasyMAGI2RHOutput,
+    "FeiHouEasyMAGI2RHSecond": FeiHouEasyMAGI2RHSecond,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "FeiHouEasyMAGI2RHLoader": "FeiHou Easy MAGI-2 加载器（三级内存）· RH",
@@ -362,4 +391,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "FeiHouEasyMAGI2RHMedia": "FeiHou Easy MAGI-2 媒体 · RH",
     "FeiHouEasyMAGI2RH": "FeiHou Easy MAGI-2 生成 · RH",
     "FeiHouEasyMAGI2RHOutput": "FeiHou Easy MAGI-2 输出 · RH",
+    "FeiHouEasyMAGI2RHSecond": "FeiHou Easy MAGI-2 二采放大 · RH",
 }

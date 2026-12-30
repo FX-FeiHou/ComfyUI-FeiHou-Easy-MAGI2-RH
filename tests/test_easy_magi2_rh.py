@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -404,6 +405,27 @@ class Codec(unittest.TestCase):
         full = plain | {f"x.int4_{i:04d}.{k}": v[i : i + 1] for i in range(3) for k, v in (("inv", inv), ("left", left), ("right", right))}
         self.same(self.decode(full), want * inv.float()[:, None] + left.float() @ right.float())
 
+    @unittest.skipUnless(torch.cuda.is_available(), "需要 NVIDIA 显卡")
+    def test_fast_experts_match_the_plain_code(self):
+        experts, E, heads = load("engine.experts"), 6, 2
+        program = experts.program("cuda")
+        if program is None:
+            self.skipTest("这张显卡不支持")
+        shape, budget = model.Shape(moe_heads=heads, experts=E, top_k=3), model.Budget(heads, 4, 700)
+        for kind in (QTIP, W4A8, "w6a8_int8", "int8_tensorwise"):
+            with self.subTest(kind), torch.inference_mode():
+                torch.manual_seed(1)
+                rows = [self.marked(kind, heads * E, r, inner=n)[1]._map(torch.Tensor.cuda) for r, n in ((4096, 512), (512, 2048))]
+                for weight in rows:
+                    weight.book = None if weight.book is None else weight.book.cuda()
+                x = torch.randn(1500, heads, 512, device="cuda").bfloat16()
+                scores = torch.rand(1500, heads, E, device="cuda") * torch.tensor([8.0, 4, 2, 1, 1, 0.5], device="cuda")  # 有热门有冷门
+                probs, ids = scores.topk(3)
+                self.assertTrue(experts.suits(*rows, 512))
+                quick = experts.run(program, experts.prepare(ids, E, (4, 700)), x, probs, rows).float()
+                plain = model._run_experts(x, ids, probs, rows, shape, budget).float()
+                self.assertLess(float((quick - plain).norm() / plain.norm()), 0.025)
+
     def test_rotation_is_its_own_inverse(self):
         x = torch.randn(3, 512)
         torch.testing.assert_close(codec.rotate(x), (x.view(3, 2, 256) @ hadamard()).view(3, 512))
@@ -612,6 +634,25 @@ class Engine(Folder):
         self.assertTrue(torch.equal(turned[..., 96:], x[..., 96:]))
         self.assertFalse(torch.allclose(turned[..., :96], x[..., :96]))
 
+    def test_fast_experts_cover_every_pair_once(self):
+        experts = load("engine.experts")
+        counts = np.array([0, 5, 129, 0, 700, 128, 1, 0, 40, 3])
+        for size, lines in ((1, 128), (2, 256), (16, 100000)):
+            seen = np.zeros(counts.sum(), int)
+            starts = np.cumsum(counts) - counts
+            for first, last, tiles in experts._plan(counts, size, lines):
+                self.assertLessEqual(last - first, size)
+                at = 0
+                for expert, start, count, slot in tiles:
+                    self.assertEqual(slot, at)
+                    self.assertTrue(first + expert < last and 0 < count <= 128)
+                    self.assertTrue(starts[first + expert] <= start and start + count <= starts[first + expert] + counts[first + expert])
+                    seen[start : start + count] += 1
+                    at += count
+                self.assertLess(at, lines + 128)
+            self.assertTrue((seen == 1).all())
+        self.assertIsNone(experts.program("cpu"))
+
     def test_attention_sinks(self):
         torch.manual_seed(0)
         q, k, v, sinks = torch.randn(9, 4, 128), torch.randn(9, 2, 128), torch.randn(9, 2, 128), torch.randn(4) * 3
@@ -646,9 +687,12 @@ class Engine(Folder):
         self.assertEqual(sequence.latent_lengths(10, 25.0), (63, 431))
         self.assertEqual(sequence.latent_lengths(10, 12.5)[0], 32)
         for seconds in (1, 2.5, 5, 7.5, 15):
-            for fps in (12.5, 25.0):
+            for fps in map(float, nodes.FRAME_RATES):
                 video, audio = sequence.latent_lengths(seconds, fps)
                 self.assertEqual(tiering.output_tokens(640, 352, seconds, fps), video * 40 * 22 + audio + 500)
+                shown = 1 + 4 * (video - 1) + sequence.tail_frames(fps)
+                self.assertTrue(seconds * fps <= shown < seconds * fps + 4)  # 够长，最多多出不到 4 帧
+                self.assertGreaterEqual(audio * 1024 / 44100, shown / fps - 1e-6)
 
 
 # --------------------------------------------------------------------------- 规划
@@ -955,7 +999,7 @@ class Nodes(Folder):
 
     def test_workflow_matches_nodes(self):
         files = sorted((ROOT / "workflow").glob("*.json"))
-        self.assertEqual(len(files), 2)  # 中文版、英文版
+        self.assertEqual(len(files), 4)  # 一遍、两遍，各有中文版和英文版
         flows = [json.loads(p.read_text(encoding="utf-8")) for p in files]
         for flow in flows:
             for node in flow["nodes"]:
@@ -977,12 +1021,15 @@ class Nodes(Folder):
         shape = [(f["links"], [(n["id"], n["type"], n["pos"], n["size"], n["mode"],
                                None if n["type"] in ("Note", "MarkdownNote", "FeiHouEasyMAGI2RH") else n.get("widgets_values"))
                               for n in f["nodes"]]) for f in flows]
-        self.assertEqual(shape[0], shape[1])
+        for a, b in ((x, y) for i, x in enumerate(shape) for y in shape[i + 1 :] if len(x[1]) == len(y[1])):
+            self.assertEqual(a, b)
+        self.assertEqual(sorted(len(nodes_) for _, nodes_ in shape), [17, 17, 20, 20])
         # LoRA 默认略过，步数是官方的 16
         for flow in flows:
             by_type = {n["type"]: n for n in flow["nodes"]}
             self.assertEqual(by_type["FeiHouEasyMAGI2RHLora"]["mode"], 4)
-            self.assertEqual(by_type["BasicScheduler"]["widgets_values"][1], 16)
+            plans = [n["widgets_values"] for n in flow["nodes"] if n["type"] == "BasicScheduler"]
+            self.assertEqual(plans, [["simple", 16, 1], ["simple", 5, 0.3]][: 2 if "FeiHouEasyMAGI2RHSecond" in by_type else 1])
             self.assertEqual(by_type["ModelAttentionBackend"]["widgets_values"], ["comfy kitchen attention"])
             self.assertIn("VHS_VideoCombine", by_type)  # 平台按它识别成片
             self.assertEqual(by_type["FeiHouEasyMAGI2RHLoader"]["widgets_values"][:4],
@@ -1054,13 +1101,13 @@ class Native(Folder):
         self.refs = sequence.References([torch.randn(5, 64)], [torch.randn(48, 1, 2, 3)], [], [-1])
         self.text, self.first = torch.randn(6, 32), torch.randn(48, 1, 2, 4)
 
-    def run_nodes(self, patched=None, first=None, steps=3, sampler="euler", sigmas=None):
+    def run_nodes(self, patched=None, first=None, steps=3, sampler="euler", sigmas=None, latent=None):
         """和工作流里同样的接法，返回 (画面, 声音) latent、采样器收到的噪波和 sigma。"""
         from comfy_extras import nodes_custom_sampler as custom
 
         patched = patched or self.model
         positive = [[self.text[None], {"magi2": {"fps": 12.5, "refs": self.refs}}]]
-        latent = self.native.make_latent((3, 2, 4), 9, first)
+        latent = latent or self.native.make_latent((3, 2, 4), 9, first)
         noise = custom.Noise_RandomNoise(7)
         if sigmas is None:
             sigmas = custom.BasicScheduler.execute(patched, "simple", steps, 1.0)[0]
@@ -1116,6 +1163,47 @@ class Native(Folder):
                 self.same(got, want)
                 if first is not None:
                     self.assertLess(float((got[0][:, :1] - want[0][:, :1]).abs().max()), 1e-4)
+
+    def test_second_pass(self):
+        """二次采样：画面放大后再细化，声音和首帧保持不变，分层计划按新的尺寸重做。"""
+        from comfy_extras.nodes_custom_sampler import BasicScheduler
+
+        pipeline, video_vae = load("engine.pipeline"), load("engine.video_vae")
+
+        class Codec:  # 每格 16x16 像素、每 4 帧一格的假 VAE
+            def decode(self, x):
+                return (x[:, :3].repeat_interleave(16, 3).repeat_interleave(16, 4).repeat_interleave(4, 2)[:, :, 3:] * 0.1 + 0.5).movedim(1, -1)
+
+            def encode(self, x):
+                assert x.min() >= 0 and x.max() <= 1
+                return x[::4, 8::16, 8::16].movedim(-1, 0).repeat(16, 1, 1, 1)[None]
+
+        class Vae:
+            def __init__(self, path):
+                self.vae = Codec()
+
+            def encode(self, frames):
+                return torch.full((48, 1, frames.shape[1] // 16, frames.shape[2] // 16), 0.25)
+
+        for first in (None, self.first):
+            with self.subTest(first=first is not None), mock.patch.object(video_vae, "VideoVAE", Vae), \
+                    mock.patch.object(load("engine.references"), "first_frame", lambda path, w, h: np.zeros((1, h, w, 3), np.uint8)):
+                self.plans.clear()
+                small = [x[None] for x in self.run_nodes(first=first)[0]]
+                nested = self.native.comfy.nested_tensor.NestedTensor(small)
+                latent = pipeline.enlarge(nested, 1.5, "首帧.png" if first is not None else None, "vae")
+                self.assertEqual([tuple(x.shape) for x in latent["samples"].unbind()], [(1, 48, 3, 4, 6), (1, 64, 9)])
+                before = [x[0].clone() for x in latent["samples"].unbind()]
+                sigmas = BasicScheduler.execute(self.model, "simple", 3, 0.3)[0]
+                self.assertEqual(len(sigmas), 4)
+                video, audio = self.run_nodes(latent=latent, sigmas=sigmas)[0]
+                self.assertTrue(torch.isfinite(video).all() and not torch.allclose(video, before[0], atol=1e-2))
+                self.assertLess(float((audio - small[1][0]).abs().max()), 1e-4)
+                if first is not None:
+                    self.assertLess(float((video[:, :1] - before[0][:, :1]).abs().max()), 1e-4)
+                self.assertEqual(self.plans[1] - self.plans[0], 3 * (4 * 6 - 2 * 4))
+        with self.assertRaisesRegex(ValueError, "第一遍"):
+            pipeline.enlarge(small[0], 1.5, None, "vae")
 
     def test_shift_node(self):
         from comfy_extras.nodes_minimax_h3 import MiniMaxH3SigmaShift

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from . import codec
+from . import codec, experts
 from .store import Layer, Store
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
@@ -320,21 +320,31 @@ def _run_experts(x: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, weight
     return out.view(S, g, d)
 
 
-def _moe(x: torch.Tensor, layer: Layer, store: Store, w: dict, shape: Shape, budget: Budget) -> torch.Tensor:
-    """每个头只读写自己的那几列，结果直接写回 ``x``。"""
+def _groups(shape: Shape, budget: Budget) -> list[tuple[int, int]]:
+    return [(h, min(h + budget.head_group, shape.moe_heads)) for h in range(0, shape.moe_heads, budget.head_group)]
+
+
+def _fetch_experts(layer: Layer, store: Store, shape: Shape, group: tuple[int, int]):
+    return store.fetch(lambda: layer.experts(group[0] * shape.experts, group[1] * shape.experts))
+
+
+def _moe(x: torch.Tensor, following, layer: Layer, store: Store, w: dict, shape: Shape, budget: Budget) -> torch.Tensor:
+    """每个头只读写自己的那几列，结果直接写回 ``x``。``following``：已经在传的第一组专家。"""
     H = shape.moe_heads
     heads = x.view(x.shape[0], H, -1)
     ids, probs = _route(heads, w["router"], w["bias"], shape)
-    groups = [(h, min(h + budget.head_group, H)) for h in range(0, H, budget.head_group)]
-
-    def fetch(group):
-        return store.fetch(lambda: layer.experts(group[0] * shape.experts, group[1] * shape.experts))
-
-    following = fetch(groups[0])
+    groups = _groups(shape, budget)
+    fast = experts.program(x.device) if experts.suits(*following[0], heads.shape[-1]) else None
+    batch = min(32, budget.expert_batch), budget.row_batch
+    jobs = [] if fast is None else [experts.prepare(ids[:, a:b], shape.experts, batch) for a, b in groups]
     for n, (first, last) in enumerate(groups):
         weights = store.ready(following)
-        following = fetch(groups[n + 1]) if n + 1 < len(groups) else None  # 边算边传下一组
-        heads[:, first:last] = _run_experts(heads[:, first:last], ids[:, first:last], probs[:, first:last], weights, shape, budget)
+        following = _fetch_experts(layer, store, shape, groups[n + 1]) if n + 1 < len(groups) else None  # 边算边传下一组
+        mine = heads[:, first:last]
+        if fast is not None:
+            mine.copy_(experts.run(fast, jobs[n], mine, probs[:, first:last], weights))
+        else:
+            mine.copy_(_run_experts(mine, ids[:, first:last], probs[:, first:last], weights, shape, budget))
         del weights
     return x
 
@@ -403,7 +413,8 @@ def _feed_forward(x: torch.Tensor, layer: Layer, store: Store, w: dict, sizes, s
         return _chain(x, steps("", groups), sizes, out=x)
 
     split = w["split_linear"]
-    routed = _moe(_linear(x, split, sizes, split.length), layer, store, w, shape, budget)
+    following = _fetch_experts(layer, store, shape, _groups(shape, budget)[0])  # 边算下面的线性层边传
+    routed = _moe(_linear(x, split, sizes, split.length), following, layer, store, w, shape, budget)
     routed = _linear(routed, w["merge_linear"], sizes, hidden)
     extra = _chain(x, steps("shared_", 1), sizes)
     return routed.add_(_chain(x, steps("modality_", 3), sizes, out=extra, add=True))

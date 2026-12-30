@@ -127,5 +127,13 @@
   "FeiHouEasyMAGI2RHOutput": {
     "display_name": "FeiHou Easy MAGI-2 输出 · RH",
     "inputs": {}
+  },
+  "FeiHouEasyMAGI2RHSecond": {
+    "display_name": "FeiHou Easy MAGI-2 二采放大 · RH",
+    "inputs": {
+      "scale": {
+        "name": "放大倍数"
+      }
+    }
   }
 }

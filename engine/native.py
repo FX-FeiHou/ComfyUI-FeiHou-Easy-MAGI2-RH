@@ -207,6 +207,16 @@ def make_latent(grid, sounds: int, first_frame: torch.Tensor | None) -> dict:
     return {"samples": nested([video, audio]), "noise_mask": nested([mask, torch.ones(1, 1, sounds)])}
 
 
+def second_latent(video: torch.Tensor, audio: torch.Tensor, first_frame: torch.Tensor | None) -> dict:
+    """第二遍采样用的 latent：画面按 sigma 重新加噪再细化，声音已经完成，保持不动。"""
+    latent = make_latent(video.shape[2:], audio.shape[-1], first_frame)
+    if first_frame is not None:
+        video = torch.cat([latent["samples"].unbind()[0][:, :, :1].to(video), video[:, :, 1:]], 2)
+    mask = torch.ones(1, 1, *video.shape[2:]) if first_frame is None else latent["noise_mask"].unbind()[0]
+    nested = comfy.nested_tensor.NestedTensor
+    return {"samples": nested([video, audio]), "noise_mask": nested([mask, torch.zeros(1, 1, audio.shape[-1])])}
+
+
 class AudioVAE:
     """给原版 ``VAEDecodeAudio`` 用。权重很小，解码时才装载，用完就放。"""
 

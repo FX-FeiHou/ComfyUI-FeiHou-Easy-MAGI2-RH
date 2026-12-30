@@ -104,6 +104,12 @@ def _qtip_book(codebook: torch.Tensor) -> torch.Tensor:
     return torch.cat([codebook[first], codebook[second]], 1).to(BF).contiguous().view(torch.int64).flatten()
 
 
+
+def qtip_codebook(table: torch.Tensor) -> torch.Tensor:
+    """从 :func:`_qtip_book` 的大表取回原来的码表 [1024, 2]，下标是 10 bit 窗口。"""
+    window = torch.arange(1024, device=table.device)
+    return table[(window & 15) | (window >> 8) << 8 | ((window >> 4) & 15) << 12].view(BF).view(1024, 4)[:, :2].float()
+
 def _qtip(p, table, info):
     """每 4 bit 决定 2 个权重，取值还取决于前面 6 bit（10 bit 滑动窗口查 1024 项码表）。"""
     packed = p["weight"]
