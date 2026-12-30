@@ -284,20 +284,20 @@ def output_tokens(width: int, height: int, seconds: float, fps: float) -> int:
 # --------------------------------------------------------------------------- 规划
 
 # (一次上传几个头的专家, 一次展开几个专家, 一次计算多少行)：显存越小，每批越小，只是慢一点
-BUDGETS = ((4, 64, 32768), (2, 32, 16384), (1, 8, 4096))
+BUDGETS = ((4, 64, 32768), (2, 32, 16384), (1, 32, 16384))
 SLOTS = 2  # 提前读取用的两块轮换缓冲区
 
 
 def working_bytes(tokens: int, budget: tuple[int, int, int], layer: int = 0) -> int:
     """计算时除常驻权重外要用的显存。``layer``：最大一层的字节数。
 
-    按 RTX 5090 上真实尺寸的实测（含碎片）拟合并略放宽：1.46 万 token 时三档各占 6.4 / 4.7 / 4.7 GB，
-    5.8 万 token 时最大、最小两档各占 12.5 / 10.6 GB。实测用的是 2bit 版（一个头的专家约 0.22 GB）；
+    按 RTX 5090 上真实 2bit 权重的实测（含碎片）拟合，另留约 1 GB 余量：1.5 万 token 时三档各占 5.7 / 4.2 / 4.0 GB，
+    5.2 万 token 时各占 9.8 / 7.5 / 6.9 GB，8.2 万 token 时最小一档占 9.3 GB。一个头的专家约 0.22 GB；
     更大的格式按多出来的大小另加，正在算的和提前传的各一份。
     """
     heads, _, rows = budget
     larger = max(0.0, layer / 16 - 0.217 * GIB)
-    return int(tokens * (150_000 + heads * 2_000) + (2.9 + heads * 0.25 + rows * 34e-6) * GIB + 2 * heads * larger)
+    return int(tokens * (76_000 + heads * 12_000) + (2.9 + heads * 0.25 + rows * 34e-6) * GIB + 2 * heads * larger)
 
 
 @dataclass

@@ -22,7 +22,7 @@ import comfy.patcher_extension
 import comfy.supported_models_base
 import comfy.utils
 import torch
-from comfy.ldm.modules.attention import attention_pytorch
+from comfy.ldm.modules import attention as comfy_attention
 
 from . import audio_vae, model, sequence, store
 
@@ -32,8 +32,29 @@ if not hasattr(comfy.model_sampling, "ModelSamplingAV"):
     raise RuntimeError("当前 ComfyUI 版本太旧，不支持音视频双 shift 采样，请先更新 ComfyUI")
 
 
-def attend(q, k, v, heads, scale, options):
-    return attention_pytorch(q, k, v, heads, skip_reshape=True, skip_output_reshape=True, scale=scale, transformer_options=options)
+def _int8():
+    """ComfyUI 自带的 INT8 注意力；版本太旧或显卡不支持时为 None。"""
+    function = comfy_attention.get_attention_function("comfy_kitchen_int8", None)
+    kitchen = getattr(comfy_attention, "comfy_kitchen", None)
+    return function if function and kitchen.int8_attention_is_available(mm.get_torch_device()) else None
+
+
+def attend(q, k, v, heads, scale, options, bias=None):
+    """没接注意力节点时用 INT8（比 PyTorch 自带的快得多，误差不到 1%），接了就听节点的。"""
+    function = (_int8() if bias is not None else None) or comfy_attention.attention_pytorch
+    return function(q, k, v, heads, mask=bias, skip_reshape=True, skip_output_reshape=True, scale=scale, transformer_options=options)
+
+
+def _takes_bias(options) -> bool:
+    chosen, int8 = (options or {}).get("optimized_attention_override"), _int8()
+    if int8 is None:
+        return False
+    # ComfyUI「Model Attention Backend」选 comfy kitchen 时，会把 INT8 的专用入口挂在这个属性上
+    entry = getattr(int8, "container_function", None)
+    return chosen is None or (entry is not None and getattr(chosen, "container_function", None) is entry)
+
+
+attend.takes_bias = _takes_bias
 
 
 class Network(torch.nn.Module):

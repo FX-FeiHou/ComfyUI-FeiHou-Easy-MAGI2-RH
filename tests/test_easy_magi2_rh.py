@@ -512,6 +512,13 @@ class Engine(Folder):
             self.assertEqual(len(used), 24)
             self.assertFalse(weights.adapters)
 
+    def test_old_speed_lora_skips_the_edge_layers(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        layers = [{layer for layer, _ in lora.load(tiny_lora(root / f"{name}.safetensors"), 1.0, "cpu")}
+                  for name in ("magi2_dmd2_v3_4-6step_WIP_g0042", "other")]
+        self.assertEqual(layers, [{2, 3}, {0, 1, 2, 3}])
+
     def test_lora_in_the_whole_model(self):
         torch.manual_seed(0)
         path, budget = tiny_model(self.root / "tiny"), model.Budget(4, 64, 4096)
@@ -614,6 +621,21 @@ class Engine(Folder):
         want = torch.einsum("hst,thd->shd", score, v.repeat_interleave(2, 1))
         self.assertLess((got - want).norm() / want.norm(), 0.01)
 
+    def test_attention_sinks_as_bias(self):
+        """给 INT8 内核用的写法（128 维 + 掩码）和通用写法（136 维）结果一致。"""
+        def biased(q, k, v, heads, scale, options, bias):
+            self.assertEqual(q.shape[-1], 128)
+            return torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), attn_mask=bias, scale=scale).to(q.dtype)
+
+        def plain(q, k, v, heads, scale, options):
+            return torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), scale=scale).to(q.dtype)
+
+        biased.takes_bias = lambda options: True
+        q, k, v = (torch.randn(9, heads, 128).bfloat16() for heads in (4, 2, 2))
+        sinks = torch.randn(4) * 3
+        a, b = (model._with_sinks(q.clone(), k, v, sinks, attend) for attend in (biased, plain))
+        self.assertTrue(torch.allclose(a.float(), b.float(), atol=2e-2))
+
     def test_broken_file_is_refused(self):
         path = tiny_model(self.root / "tiny") / "part1.safetensors"
         path.write_bytes(path.read_bytes()[:-5000])
@@ -715,6 +737,13 @@ class Plan(unittest.TestCase):
 
 
 class Media(Folder):
+    def test_prompt_tags_match_the_backend(self):
+        """提示词框里画成标签的写法，必须正好是后端认的那些。"""
+        script = (ROOT / "web" / "feihou_easy_magi2_rh.js").read_text(encoding="utf-8")
+        self.assertIn(f"const MENTION = /{media._MENTION.pattern}/gi;", script)
+        for word, kind in media._ALIASES.items():
+            self.assertIn(f'{word}: "{kind}"', script)
+
     def test_mentions_skip_empty_cards(self):
         cards = [item("image", 1), item("image", 3), item("video", 2), item("audio", 1)]
         self.assertEqual(media.map_mentions("让@Image1走向@图片3，动作参考@Video2，声音@音频1", cards),
@@ -954,6 +983,7 @@ class Nodes(Folder):
             by_type = {n["type"]: n for n in flow["nodes"]}
             self.assertEqual(by_type["FeiHouEasyMAGI2RHLora"]["mode"], 4)
             self.assertEqual(by_type["BasicScheduler"]["widgets_values"][1], 16)
+            self.assertEqual(by_type["ModelAttentionBackend"]["widgets_values"], ["comfy kitchen attention"])
             self.assertIn("VHS_VideoCombine", by_type)  # 平台按它识别成片
             self.assertEqual(by_type["FeiHouEasyMAGI2RHLoader"]["widgets_values"][:4],
                              [assets.KINDS[k][2] for k in ("model", "text_encoder", "video_vae", "audio_vae")])
@@ -1119,6 +1149,31 @@ class Native(Folder):
         self.assertTrue(all(torch.equal(a, b) for a, b in zip(plain, again)))
         self.assertEqual({i for i, _, _ in seen}, {0, 1, 2, 3})
         self.assertTrue(all(heads == per_group for _, heads, per_group in seen))
+
+    def test_int8_attention_is_used_when_available(self):
+        """没接注意力节点，或接了并选 comfy kitchen：走 INT8；选 pytorch 或别的加速节点：听节点的。"""
+        from comfy.ldm.modules import attention as comfy_attention
+
+        seen = []
+
+        def int8(q, k, v, heads, mask=None, **options):
+            seen.append(q.shape[-1])
+            return comfy_attention.attention_pytorch(q, k, v, heads, mask=mask, **options)
+
+        int8.container_function = lambda *args, **options: None
+        plain = self.run_nodes(steps=1)[0]
+        with mock.patch.object(self.native, "_int8", lambda: int8):
+            for chosen, expected in ((None, True), (int8, True), (comfy_attention.attention_pytorch, False)):
+                with self.subTest(chosen=getattr(chosen, "__name__", None)):
+                    seen.clear()
+                    patched = self.model.clone()
+                    if chosen is not None:
+                        patched.set_model_optimized_attention(chosen)
+                    got = self.run_nodes(patched, steps=1)[0]
+                    self.assertEqual(set(seen), {128} if expected else set())
+                    # 随机小模型会把舍入放大到 10%，数值是否一致由 Engine.test_attention_sinks_as_bias 核对
+                    self.assertTrue(all(torch.isfinite(x).all() for x in got))
+                    self.assertEqual(all(torch.equal(a, b) for a, b in zip(plain, got)), not expected)
 
     def test_replacing_one_layer(self):
         seen, patched = [], self.model.clone()

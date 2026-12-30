@@ -63,55 +63,83 @@ def _chunks(sizes: list[int], step: int = ROWS):
 
 def _rms(x: torch.Tensor) -> torch.Tensor:
     x = x.float()
-    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+    return x * _rms_scale(x)
 
 
-def _norm(x: torch.Tensor, weight: torch.Tensor, sizes, dtype) -> torch.Tensor:
-    dim = x.shape[-1]
-    weight = weight.view(-1, dim)
-    out = torch.empty(x.shape, dtype=dtype, device=x.device)
+def _rms_scale(x: torch.Tensor) -> torch.Tensor:
+    return torch.rsqrt(torch.linalg.vector_norm(x, dim=-1, keepdim=True).square_().div_(x.shape[-1]).add_(1e-6))
+
+
+def _norm_(x: torch.Tensor, weight: torch.Tensor, sizes) -> torch.Tensor:
+    """归一化，直接写回 ``x``：长视频时这一份有好几百 MB，不另存。"""
+    weight = weight.view(-1, x.shape[-1])
     for rows, modality in _chunks(sizes):
-        out[rows] = (_rms(x[rows]) * weight[modality if weight.shape[0] > 1 else 0]).to(dtype)
-    return out
+        x[rows] = (_rms(x[rows]) * weight[modality if weight.shape[0] > 1 else 0]).to(x.dtype)
+    return x
 
 
-def _gated(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    """截断的 SwiGLU：gate·sigmoid(1.702·gate)·(up+1)，fp32 计算。会改写传入的两个张量。"""
-    left = F.silu(gate.clamp_(max=7.0).float().mul_(1.702), inplace=True)  # = 1.702·gate·sigmoid(1.702·gate)
-    return left.mul_(up.clamp_(-7.0, 7.0).float().add_(1).mul_(1 / 1.702))
+STEEP = 1.702
 
 
-def _apply(x: torch.Tensor, weight: codec.Weight, matrix: torch.Tensor) -> torch.Tensor:
-    return F.linear(codec.rotate(x.to(matrix.dtype)) if weight.rotated else x.to(matrix.dtype), matrix)
+def _gated(pair: torch.Tensor) -> torch.Tensor:
+    """截断的 SwiGLU：g = min(gate, 7)、u = clamp(up, ±7)，结果是 g·sigmoid(1.702·g)·(u+1) 的 1.702 倍。
+
+    ``pair`` 是已经乘过 1.702 的 [gate | up]，会被改写。两个 1.702 都并进前后的矩阵乘里，
+    这里只剩三遍读写，长视频时激活函数才不会比矩阵乘还慢。
+    """
+    gate, up = pair.chunk(2, -1)
+    left = F.silu(gate.clamp_(max=7 * STEEP), inplace=True)  # = 1.702·g·sigmoid(1.702·g)
+    return torch.addcmul(left, left, up.clamp_(-7 * STEEP, 7 * STEEP), value=1 / STEEP)
 
 
-def _linear(x: torch.Tensor, weight: codec.Weight, sizes, out_features: int, activation=None) -> torch.Tensor:
-    """按模态分组的线性层；``activation`` 在每段算完后立刻执行，省下整份中间结果。"""
-    total = weight.length
-    grouped = total > out_features
-    sections = sizes if grouped else [x.shape[0]]
-    out, start = None, 0
-    for modality, size in enumerate(sections):
-        if not size:
-            continue
-        matrix = weight.rows(modality * out_features, (modality + 1) * out_features).decode() if grouped else weight.decode()
-        for begin in range(start, start + size, ROWS):
-            rows = slice(begin, min(begin + ROWS, start + size))
-            part = _apply(x[rows], weight, matrix)
-            for adapter in weight.lora:
-                part = part + adapter.delta(x[rows], modality, out_features).to(part.dtype)
-            if activation is not None:
-                part = activation(part).to(x.dtype)
-            if out is None:
-                out = torch.empty(x.shape[0], part.shape[-1], dtype=part.dtype, device=x.device)
-            out[rows] = part
-        start += size
-        del matrix
-    return out
+def _bmm(x: torch.Tensor, matrix: torch.Tensor, scale: float) -> torch.Tensor:
+    """scale · x @ matrixᵀ，缩放在 fp32 的累加器里做，不多一次舍入。"""
+    return torch.baddbmm(x.new_zeros(()), x, matrix.transpose(1, 2), beta=0, alpha=scale)
 
 
 def _swiglu(x: torch.Tensor) -> torch.Tensor:
-    return _gated(*x.chunk(2, -1))
+    return _gated(x.mul_(STEEP)).mul_(1 / STEEP)
+
+
+def _section(weight: codec.Weight, modality: int | None, out_features: int):
+    """展开一种模态的矩阵（None：各模态共用），返回对若干行做线性变换的函数。"""
+    matrix = (weight if modality is None else weight.rows(modality * out_features, (modality + 1) * out_features)).decode()
+
+    def run(x: torch.Tensor) -> torch.Tensor:
+        made = x.to(matrix.dtype)
+        made = F.linear(codec.rotate(made) if weight.rotated else made, matrix)
+        for adapter in weight.lora:
+            made = made + adapter.delta(x, modality or 0, out_features).to(made.dtype)
+        return made
+
+    return run
+
+
+def _chain(x: torch.Tensor, steps, sizes, out: torch.Tensor | None = None, add: bool = False) -> torch.Tensor:
+    """依次经过几个线性层 ``steps`` = [(权重, 输出宽度), …]，中间用 SwiGLU 相连。
+
+    按行分批一口气算到底，很宽的中间结果只占一批的显存。``out`` 可以就是 ``x``。
+    """
+    grouped, start = steps[0][0].length > steps[0][1], 0
+    for modality, size in enumerate(sizes if grouped else [x.shape[0]]):
+        if not size:
+            continue
+        runs = [_section(weight, modality if grouped else None, width) for weight, width in steps]
+        for begin in range(start, start + size, ROWS):
+            rows = slice(begin, min(begin + ROWS, start + size))
+            part = runs[0](x[rows])
+            for run in runs[1:]:
+                part = run(_swiglu(part))
+            if out is None:
+                out = torch.empty(x.shape[0], part.shape[-1], dtype=part.dtype, device=x.device)
+            out[rows] = out[rows] + part if add else part
+        start += size
+        del runs
+    return out
+
+
+def _linear(x: torch.Tensor, weight: codec.Weight, sizes, out_features: int) -> torch.Tensor:
+    return _chain(x, [(weight, out_features)], sizes)
 
 
 # --------------------------------------------------------------------------- 注意力
@@ -128,12 +156,29 @@ def _plain_attention(q, k, v, heads, scale, options):
     return F.scaled_dot_product_attention(q, k, v, scale=scale)
 
 
-def _with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, attend=_plain_attention, options=None) -> torch.Tensor:
-    """带“汇点”的注意力：每个头多一个键，打分恒为 sinks、数值为 0，只分走一部分权重。
+def _biased_attention(q, k, v, sinks, attend, options) -> torch.Tensor:
+    """汇点做成一个全 0 的键，打分由掩码直接加上：头的宽度仍是 128，正好是 INT8 内核最快的尺寸。"""
+    S, H, D = q.shape
+    share = H // k.shape[1]
+    bias = q.new_zeros(H, 1, S + 1, dtype=torch.float32)
+    bias[:, 0, S] = sinks.float()
+    for g in range(k.shape[1]):
+        heads = slice(g * share, (g + 1) * share)
+        key, value = (F.pad(t[:, g], (0, 0, 0, 1))[None, None] for t in (k, v))
+        got = attend(q[:, heads].transpose(0, 1)[None].contiguous(), key, value, share, D**-0.5, options, bias[None, heads].expand(1, share, S, S + 1))
+        q[:, heads] = got[0].transpose(0, 1)
+    return q
 
-    做法是给 q、k 各加 8 维：q 的附加维全为 1，普通键的附加维为 0，汇点键只有附加维有值，
+
+def _with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.Tensor, attend=_plain_attention, options=None) -> torch.Tensor:
+    """带“汇点”的注意力：每个头多一个键，打分恒为 sinks、数值为 0，只分走一部分权重。结果写在 ``q`` 里返回。
+
+    ``attend.takes_bias(options)`` 为真时走 :func:`_biased_attention`；否则用任何注意力都能算的写法：
+    给 q、k 各加 8 维：q 的附加维全为 1，普通键的附加维为 0，汇点键只有附加维有值，
     并把 sinks 拆成几个 bf16 的和以保住精度。这样一次标准的注意力就算完了。
     """
+    if getattr(attend, "takes_bias", lambda options: False)(options):
+        return _biased_attention(q, k, v, sinks, attend, options)
     S, H, D = q.shape
     G = k.shape[1]
     share = H // G
@@ -143,7 +188,6 @@ def _with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.
         parts.append(left.to(torch.bfloat16))
         left = left - parts[-1].double()
     tail = torch.stack(parts + [torch.zeros_like(parts[0])] * (extra - len(parts)), -1)  # [H, extra]
-    out = torch.empty(S, H, D, dtype=torch.bfloat16, device=q.device)
     ones = q.new_ones(S, share, extra)
     for g in range(G):  # 每组 kv 单独算，显存峰值小
         heads = slice(g * share, (g + 1) * share)
@@ -154,30 +198,29 @@ def _with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sinks: torch.
         value = v.new_zeros(share, S + 1, D + extra)
         value[:, :S, :D] = v[:, g]
         got = attend(query, key[None], value[None], share, D**-0.5, options)
-        out[:, heads] = got[0, ..., :D].transpose(0, 1)
-    return out
+        q[:, heads] = got[0, ..., :D].transpose(0, 1)  # 这组头的 q 已经用完
+    return q
 
 
 def _attention(x: torch.Tensor, rope: torch.Tensor, sizes, w: dict, shape: Shape, attend=_plain_attention, options=None) -> torch.Tensor:
     H, G, D = shape.heads_q, shape.heads_kv, shape.head_dim
-    x = _norm(x, w["pre_norm"], sizes, x.dtype)
+    x = _norm_(x, w["pre_norm"], sizes)
     gate = torch.empty(x.shape[0], H, device=x.device)
     table = w["gate"].view(-1, H, x.shape[-1])
     for rows, modality in _chunks(sizes):
         gate[rows] = torch.sigmoid(F.linear(x[rows].float(), table[modality if table.shape[0] > 1 else 0]))
     qkv = _linear(x, w["qkv"], sizes, (H + 2 * G) * D)
-    q, k, v = qkv.split([H * D, G * D, G * D], 1)
+    q, k, v = qkv.view(-1, H + 2 * G, D).split([H, G, G], 1)
 
-    def positioned(t, heads, weight):
-        weight, t = weight.view(-1, D), t.reshape(-1, heads, D)
-        out = torch.empty(t.shape, dtype=torch.bfloat16, device=t.device)
+    def position_(t, weight):  # 就地
+        weight = weight.view(-1, D)
         for rows, modality in _chunks(sizes):
             normed = _rms(t[rows]) * weight[modality if weight.shape[0] > 1 else 0]
-            out[rows] = _rotate_positions(normed, rope[rows]).to(torch.bfloat16)
-        return out
+            t[rows] = _rotate_positions(normed, rope[rows]).to(t.dtype)
 
-    q, k = positioned(q, H, w["q_norm"]), positioned(k, G, w["k_norm"])
-    out = _with_sinks(q, k, v.reshape(-1, G, D), w["sinks"], attend, options)
+    position_(q, w["q_norm"])
+    position_(k, w["k_norm"])
+    out = _with_sinks(q, k, v, w["sinks"], attend, options)
     del q, k, v, qkv
     for rows, _ in _chunks(sizes):
         out[rows] = (out[rows].float() * gate[rows][..., None]).to(torch.bfloat16)
@@ -187,7 +230,7 @@ def _attention(x: torch.Tensor, rope: torch.Tensor, sizes, w: dict, shape: Shape
 class Attention(torch.nn.Module):
     """一层的注意力。单独成模块，加速节点可以整体替换 ``forward``。
 
-    x [L, hidden]：按 视频、音频、文字 排好序的行，``sizes`` 是各自的行数；rope [L, rope_dim]；
+    x [L, hidden]：按 视频、音频、文字 排好序的行（之后不再用，可以就地改写），``sizes`` 是各自的行数；rope [L, rope_dim]；
     ``weights``：这一层的 qkv、proj、gate、sinks、pre_norm、q_norm、k_norm。返回 [L, hidden]。
     """
 
@@ -261,11 +304,12 @@ def _run_experts(x: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, weight
             place = torch.arange(at, min(at + budget.row_batch, width), device=x.device)[None]
             real = place < count
             pair = pairs[(begin + place).clamp_(max=total - 1)]
-            rows = inputs[(pair // top_k).flatten()].view(*pair.shape, d)
-            hidden = _gated(*torch.bmm(rows, w_in.transpose(1, 2)).chunk(2, -1))
-            hidden = codec.rotate(hidden.to(x.dtype)) if down.rotated else hidden.to(x.dtype)
-            made = torch.bmm(hidden, w_out.transpose(1, 2))
-            results[torch.where(real, pair, total).flatten()] = made.flatten(0, 1)
+            rows = inputs.index_select(0, (pair // top_k).flatten()).view(*pair.shape, d)
+            hidden = _gated(_bmm(rows, w_in, STEEP))
+            if down.rotated:
+                hidden = codec.rotate(hidden)
+            made = _bmm(hidden, w_out, 1 / STEEP)
+            results.index_copy_(0, torch.where(real, pair, total).flatten(), made.flatten(0, 1))
         done += size
 
     results, probs = results[:total].view(S * g, top_k, d), probs.reshape(S * g, top_k, 1)
@@ -277,10 +321,10 @@ def _run_experts(x: torch.Tensor, ids: torch.Tensor, probs: torch.Tensor, weight
 
 
 def _moe(x: torch.Tensor, layer: Layer, store: Store, w: dict, shape: Shape, budget: Budget) -> torch.Tensor:
+    """每个头只读写自己的那几列，结果直接写回 ``x``。"""
     H = shape.moe_heads
     heads = x.view(x.shape[0], H, -1)
     ids, probs = _route(heads, w["router"], w["bias"], shape)
-    out = torch.empty_like(heads)
     groups = [(h, min(h + budget.head_group, H)) for h in range(0, H, budget.head_group)]
 
     def fetch(group):
@@ -290,9 +334,9 @@ def _moe(x: torch.Tensor, layer: Layer, store: Store, w: dict, shape: Shape, bud
     for n, (first, last) in enumerate(groups):
         weights = store.ready(following)
         following = fetch(groups[n + 1]) if n + 1 < len(groups) else None  # 边算边传下一组
-        out[:, first:last] = _run_experts(heads[:, first:last], ids[:, first:last], probs[:, first:last], weights, shape, budget)
+        heads[:, first:last] = _run_experts(heads[:, first:last], ids[:, first:last], probs[:, first:last], weights, shape, budget)
         del weights
-    return out.flatten(1)
+    return x
 
 
 # --------------------------------------------------------------------------- 一层
@@ -304,26 +348,27 @@ def _mix_in(s: torch.Tensor, proj: torch.Tensor, bias: torch.Tensor, sizes):
     proj = proj.view(-1, 2 * n + n * n, n * c)
     inp = torch.empty(S, c, dtype=s.dtype, device=s.device)
     post = torch.empty(S, n, dtype=s.dtype, device=s.device)
-    mix = torch.empty(S, n, n, dtype=s.dtype, device=s.device)
+    raw = torch.empty(S, n, n, device=s.device)
     for rows, modality in _chunks(sizes):
-        part = s[rows]
-        h = F.linear(_rms(part.flatten(1)), proj[modality if proj.shape[0] > 1 else 0]) + bias
+        part = s[rows].float()
+        flat = part.flatten(1)
+        h = F.linear(flat, proj[modality if proj.shape[0] > 1 else 0]).mul_(_rms_scale(flat)) + bias
         a, b, m = h.split([n, n, n * n], -1)
-        m = torch.softmax(m.view(-1, n, n), -1) + 1e-12
-        for _ in range(20):
-            m = m / (m.sum(-2, keepdim=True) + 1e-12)
-            m = m / (m.sum(-1, keepdim=True) + 1e-12)
-        inp[rows] = torch.einsum("tn,tnc->tc", torch.sigmoid(a).to(s.dtype).float(), part.float()).to(s.dtype)
-        post[rows], mix[rows] = (2 * torch.sigmoid(b)).to(s.dtype), m.to(s.dtype)
-    return inp, post, mix
+        inp[rows] = torch.bmm(torch.sigmoid(a).to(s.dtype).float()[:, None], part)[:, 0].to(s.dtype)
+        post[rows], raw[rows] = (2 * torch.sigmoid(b)).to(s.dtype), m.view(-1, n, n)
+    m = torch.softmax(raw, -1) + 1e-12
+    for _ in range(20):  # 矩阵很小，所有行一起算，不必每 4096 行重来一遍
+        m = m / (m.sum(-2, keepdim=True) + 1e-12)
+        m = m / (m.sum(-1, keepdim=True) + 1e-12)
+    return inp, post, m.to(s.dtype)
 
 
 def _mix_out(s: torch.Tensor, out: torch.Tensor, post: torch.Tensor, mix: torch.Tensor) -> None:
     """把分支输出写回四路残差（原地）。"""
     for begin in range(0, s.shape[0], ROWS):
         rows = slice(begin, begin + ROWS)
-        spread = post[rows].float()[..., None] * out[rows].float()[:, None]
-        s[rows] = torch.bmm(mix[rows].float(), s[rows].float()).add_(spread).to(s.dtype)
+        # 混合与回写并成一次矩阵乘：累加在 fp32 里做，只在写回时舍入一次
+        s[rows] = torch.bmm(torch.cat([mix[rows], post[rows][..., None]], -1), torch.cat([s[rows], out[rows][:, None]], 1))
 
 
 def _dense_weights(layer: Layer) -> tuple[dict, dict, dict]:
@@ -348,19 +393,20 @@ def _dense_weights(layer: Layer) -> tuple[dict, dict, dict]:
 def _feed_forward(x: torch.Tensor, layer: Layer, store: Store, w: dict, sizes, shape: Shape, budget: Budget) -> torch.Tensor:
     hidden = x.shape[-1]
     groups = w["pre_norm"].numel() // hidden
-    x = _norm(x, w["pre_norm"], sizes, x.dtype)
-    if "router" not in w:
-        inner = w["gate_up_proj"].length // groups
-        return _linear(_linear(x, w["gate_up_proj"], sizes, inner, _swiglu), w["down_proj"], sizes, hidden)
+    x = _norm_(x, w["pre_norm"], sizes)
 
-    def branch(name: str, count: int) -> torch.Tensor:
-        up, down = w[f"{name}_gate_up_proj"], w[f"{name}_down_proj"]
-        return _linear(_linear(x, up, sizes, up.length // count, _swiglu), down, sizes, hidden)
+    def steps(prefix: str, count: int):
+        up, down = w[f"{prefix}gate_up_proj"], w[f"{prefix}down_proj"]
+        return [(up, up.length // count), (down, hidden)]
+
+    if "router" not in w:
+        return _chain(x, steps("", groups), sizes, out=x)
 
     split = w["split_linear"]
     routed = _moe(_linear(x, split, sizes, split.length), layer, store, w, shape, budget)
     routed = _linear(routed, w["merge_linear"], sizes, hidden)
-    return routed + (branch("shared", 1) + branch("modality", 3))
+    extra = _chain(x, steps("shared_", 1), sizes)
+    return routed.add_(_chain(x, steps("modality_", 3), sizes, out=extra, add=True))
 
 
 # --------------------------------------------------------------------------- 整个模型

@@ -22,6 +22,10 @@ TARGETS = {"attention.linear_qkv", "attention.linear_proj", *(f"mlp.{n}" for n i
     "modality_gate_up_proj", "modality_down_proj"))}
 
 
+# DMD2 加速 LoRA 的 v3、v4 在首尾这几层会带来彩色斑点；作者后来重发的文件已去掉，同名的旧文件还有
+STAINS, EDGES = re.compile(r"dmd2_v[34]", re.I), {0, 1, 38, 39}
+
+
 @dataclass(frozen=True)
 class Adapter:
     a: torch.Tensor
@@ -89,9 +93,12 @@ def check(path, groups: list[checkpoint.Group], hidden: int) -> int:
 
 def load(path, strength: float, device) -> dict[tuple[int, str], Adapter]:
     out = {}
+    skip = EDGES if STAINS.search(Path(path).name) else ()
     with _open(path) as file:
         shared = (file.metadata() or {}).get("lora_alpha")
         for where, keys in _index(file, path).items():
+            if where[0] in skip:
+                continue
             a, b = (file.get_tensor(keys[k]).to(device, torch.bfloat16) for k in ("lora_A", "lora_B"))
             rank = a.shape[-2]
             alpha = float(file.get_tensor(keys["alpha"])) if "alpha" in keys else float(shared or rank)

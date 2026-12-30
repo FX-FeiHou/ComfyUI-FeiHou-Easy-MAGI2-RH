@@ -477,14 +477,20 @@ function closeMenu() {
     menu = null;
 }
 
+/** 走浏览器自己的编辑命令，这样能用 Ctrl+Z 撤销。 */
+function replaceText(textarea, start, end, text) {
+    textarea.focus();
+    textarea.setSelectionRange(start, end);
+    if (document.execCommand(text ? "insertText" : "delete", false, text)) return;
+    textarea.setRangeText(text, start, end, "end");
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 function insertMention(item) {
     const { textarea, start } = menu;
     const caret = textarea.selectionStart;
-    const tag = `@${TAGS[item.type]}${item.slot} `;
     closeMenu();
-    textarea.focus();
-    textarea.setRangeText(tag, start, caret, "end");
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    replaceText(textarea, start, caret, `@${TAGS[item.type]}${item.slot} `);
 }
 
 function highlight(index) {
@@ -508,12 +514,7 @@ function updateMenu(textarea) {
     const box = element("div", "fh-m2rh-menu");
     const rows = items.map((item) => {
         const row = element("div", "fh-m2rh-menu-row");
-        if (item.type === "image" && !item.linked) {
-            const thumb = element("img");
-            thumb.src = viewUrl(item);
-            row.append(thumb);
-        } else row.append(element("i", "", { image: "▣", video: "▶", audio: "♪" }[item.type]));
-        row.append(element("b", "", `@${TAGS[item.type]}${item.slot}`), element("span", "", item.linked ? "已外接" : item.filename));
+        row.append(makeThumb(item), element("b", "", `@${TAGS[item.type]}${item.slot}`), element("span", "", item.linked ? "已外接" : item.filename));
         row.addEventListener("pointerdown", (event) => { event.preventDefault(); stop(event); insertMention(item); });
         return row;
     });
@@ -545,6 +546,163 @@ function installMentions() {
     }, true);
     document.addEventListener("pointerdown", (event) => { if (menu && !menu.box.contains(event.target)) closeMenu(); }, true);
     document.addEventListener("wheel", (event) => { if (menu && !menu.box.contains(event.target)) closeMenu(); }, { capture: true, passive: true });
+}
+
+// ---------------------------------------------------------------- 提示词里的素材缩略图
+// 提示词框仍是原生 textarea（撤销、输入法、复制照旧），上面盖一层排版相同的透明文字，把 @Image1 的位置画成带缩略图的标签。
+
+const MENTION = /(?<![A-Za-z0-9_.@])@(image|figure|图片|图像|图|video|视频|audio|音频|声音)\s?(\d+)/gi; // 与 media.py 一致
+const KINDS = { image: "image", figure: "image", 图片: "image", 图像: "image", 图: "image", video: "video", 视频: "video", audio: "audio", 音频: "audio", 声音: "audio" };
+const LABELS = { image: "图", video: "视频", audio: "音频" };
+const SAME_TEXT = ["fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "fontKerning", "fontFeatureSettings", "letterSpacing", "wordSpacing", "lineHeight",
+    "textAlign", "textIndent", "textTransform", "tabSize", "wordBreak", "overflowWrap", "lineBreak", "direction",
+    "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"];
+const layers = new Map(); // textarea -> { box, key, tags, thumbs }
+let hover = null;
+
+const findTags = (text) => Array.from(text.matchAll(MENTION), (m) => ({ start: m.index, end: m.index + m[0].length, type: KINDS[m[1].toLowerCase()], slot: Number(m[2]) }));
+
+function makeThumb(item) {
+    if (!item?.filename || item.type === "audio") return element("i", "", item ? { image: "▣", video: "▶", audio: "♪" }[item.type] : "?");
+    const media = element(item.type === "image" ? "img" : "video");
+    if (item.type === "video") { media.muted = true; media.preload = "metadata"; media.playsInline = true; }
+    media.src = viewUrl(item) + (item.type === "video" ? "#t=0.1" : "");
+    return media;
+}
+
+function promptBoxes() {
+    const nodes = (app.canvas?.graph || app.graph)?._nodes?.filter((n) => n.type === MAIN) || [];
+    return nodes.flatMap((node) => {
+        const own = widgetOf(node, "prompt")?.element;
+        const boxes = own?.isConnected ? [own] : [...document.querySelectorAll(`[data-node-id="${CSS.escape(String(node.id))}"] textarea`)];
+        return boxes.filter((box) => box.tagName === "TEXTAREA" && box.offsetWidth).map((box) => [box, node]);
+    });
+}
+
+function drawTags(textarea, node) {
+    textarea.classList.add("fh-m2rh-prompt");
+    const source = mediaNode(node);
+    const items = source ? mentionItems(source) : [];
+    const tags = findTags(textarea.value);
+    let layer = layers.get(textarea);
+    if (!tags.length) {
+        layer?.box.remove();
+        layers.delete(textarea);
+        return;
+    }
+    if (!layer?.box.isConnected) {
+        layer = { box: element("div", "fh-m2rh-layer"), key: "", tags: [], thumbs: new Map() };
+        textarea.after(layer.box);
+        layers.set(textarea, layer);
+    }
+    const style = getComputedStyle(textarea);
+    const place = { left: textarea.offsetLeft, top: textarea.offsetTop, height: textarea.offsetHeight,
+        width: textarea.clientWidth + parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth) }; // 不含滚动条
+    const look = Object.fromEntries(SAME_TEXT.map((name) => [name, style[name]]));
+    const key = JSON.stringify([textarea.value, items, place, look]);
+    if (key !== layer.key) {
+        layer.key = key;
+        Object.assign(layer.box.style, look);
+        for (const [name, value] of Object.entries(place)) layer.box.style[name] = `${value}px`;
+        const thumbs = new Map(), parts = [];
+        let at = 0;
+        layer.tags = tags.map((tag, index) => {
+            const item = items.find((i) => i.type === tag.type && i.slot === tag.slot);
+            const name = `${index}|${tag.type}${tag.slot}|${item?.filename ? viewUrl(item) : item ? "linked" : ""}`;
+            thumbs.set(name, layer.thumbs.get(name) || makeThumb(item)); // 打字时沿用旧的，画面不闪
+            const mark = element("span", `fh-m2rh-tag${item ? "" : " is-missing"}`, textarea.value.slice(tag.start, tag.end));
+            const face = element("span");
+            face.append(thumbs.get(name), element("b", "", `${LABELS[tag.type]}${tag.slot}`));
+            mark.append(face);
+            parts.push(textarea.value.slice(at, tag.start), mark);
+            at = tag.end;
+            return { ...tag, item, mark };
+        });
+        layer.thumbs = thumbs;
+        layer.box.replaceChildren(...parts, `${textarea.value.slice(at)}\u200b`);
+    }
+    layer.box.scrollTop = textarea.scrollTop;
+}
+
+function refreshTags() {
+    const boxes = new Map(promptBoxes());
+    for (const [textarea, layer] of layers) {
+        if (boxes.has(textarea)) continue;
+        layer.box.remove();
+        layers.delete(textarea);
+    }
+    for (const [textarea, node] of boxes) drawTags(textarea, node);
+    if (hover && !hover.tag.mark.isConnected) closeHover();
+}
+
+function closeHover() {
+    hover?.box.remove();
+    hover = null;
+}
+
+/** 鼠标停在标签上时显示大图；视频静音循环播放。 */
+function openHover(tag) {
+    if (hover?.tag === tag) return;
+    closeHover();
+    const box = element("div", "fh-m2rh-hover");
+    const { item } = tag;
+    const title = `@${TAGS[tag.type]}${tag.slot}`;
+    const place = () => {
+        const rect = tag.mark.getBoundingClientRect();
+        const above = rect.top - box.offsetHeight - 6;
+        box.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - box.offsetWidth - 8))}px`;
+        box.style.top = `${above >= 8 ? above : rect.bottom + 6}px`;
+    };
+    if (item?.filename && item.type !== "audio") {
+        const media = makeThumb(item);
+        if (item.type === "video") { media.loop = true; media.autoplay = true; }
+        for (const type of ["load", "loadedmetadata"]) media.addEventListener(type, place);
+        box.append(media);
+    }
+    box.append(element("div", "", item ? `${title}  ${item.filename || "已外接"}` : `${title} 没有对应的素材`));
+    document.body.append(box);
+    hover = { box, tag };
+    place();
+}
+
+/** 标签当成一个整体：光标不停在中间，退格和 Delete 一次删掉整个。 */
+function installTags() {
+    let caret = 0, composing = false;
+    document.addEventListener("compositionstart", () => { composing = true; }, true);
+    document.addEventListener("compositionend", () => { composing = false; }, true);
+    document.addEventListener("selectionchange", () => {
+        const textarea = document.activeElement, layer = layers.get(textarea);
+        if (!layer || composing) return;
+        const { selectionStart: now, selectionEnd: end } = textarea;
+        const tag = now === end && findTags(textarea.value).find((t) => t.start < now && now < t.end);
+        if (!tag) { caret = now; return; }
+        caret = caret === tag.start ? tag.end : caret === tag.end || now - tag.start < tag.end - now ? tag.start : tag.end;
+        textarea.setSelectionRange(caret, caret);
+    });
+    document.addEventListener("keydown", (event) => {
+        const textarea = event.target;
+        if (!layers.has(textarea) || !["Backspace", "Delete"].includes(event.key) || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+        const { selectionStart: at, selectionEnd: end } = textarea;
+        const tag = at === end && findTags(textarea.value).find((t) => (event.key === "Backspace" ? t.end : t.start) === at);
+        if (!tag) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        replaceText(textarea, tag.start, tag.end, "");
+    }, true);
+    document.addEventListener("input", (event) => { if (promptNode(event.target)) refreshTags(); }, true);
+    document.addEventListener("scroll", (event) => {
+        const layer = layers.get(event.target);
+        if (layer) { layer.box.scrollTop = event.target.scrollTop; closeHover(); }
+    }, true);
+    document.addEventListener("pointermove", (event) => {
+        const tag = !event.buttons && layers.get(event.target)?.tags.find(({ mark }) => {
+            const rect = mark.getBoundingClientRect();
+            return event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
+        });
+        if (tag) openHover(tag); else closeHover();
+    }, { capture: true, passive: true });
+    for (const type of ["pointerdown", "wheel", "keydown"]) document.addEventListener(type, closeHover, { capture: true, passive: true });
+    setInterval(refreshTags, 300); // 换素材、改连线、缩放节点、切换工作流都没有统一的事件，定时核对，没变化就不重画
 }
 
 // ---------------------------------------------------------------- 样式
@@ -580,10 +738,20 @@ const STYLE = `
 .fh-m2rh-play { border: 1px solid rgba(128,128,128,.4); border-radius: 4px; background: var(--comfy-input-bg, #222); color: inherit; font-size: 11px; cursor: pointer; }
 .fh-m2rh-play { flex: 0 0 24px; height: 24px; padding: 0; }
 .fh-m2rh-trim-input:disabled, .fh-m2rh-play:disabled { opacity: .42; cursor: not-allowed; }
+.fh-m2rh-prompt { line-height: 2 !important; }
+.fh-m2rh-layer { position: absolute; z-index: 1; overflow: hidden; box-sizing: border-box; border: 0 solid transparent; color: transparent; white-space: pre-wrap; pointer-events: none; user-select: none; }
+.fh-m2rh-tag { position: relative; }
+.fh-m2rh-tag > span { position: absolute; left: -1px; right: 0; top: 50%; height: 1.85em; display: flex; align-items: center; gap: .15em; overflow: hidden; transform: translateY(-50%); border-radius: .3em; background: linear-gradient(rgba(0,226,187,.2), rgba(0,226,187,.2)), var(--comfy-input-bg, #222); color: var(--input-text, #ddd); line-height: 1.85em; letter-spacing: 0; white-space: nowrap; }
+.fh-m2rh-tag img, .fh-m2rh-tag video, .fh-m2rh-tag i { width: 0; height: 100%; flex: 1 1 0; object-fit: cover; font-style: normal; text-align: center; }
+.fh-m2rh-tag b { flex: none; padding-right: .15em; font-size: .84em; font-weight: 600; }
+.fh-m2rh-tag.is-missing > span { background: linear-gradient(rgba(255,90,90,.25), rgba(255,90,90,.25)), var(--comfy-input-bg, #222); color: #ff9b9b; }
+.fh-m2rh-hover { position: fixed; z-index: 10001; max-width: 260px; padding: 4px; border: 1px solid rgba(128,128,128,.4); border-radius: 8px; background: var(--comfy-menu-bg, #1f2126); color: var(--input-text, #ddd); box-shadow: 0 10px 30px rgba(0,0,0,.45); font: 11px/1.5 system-ui, "Segoe UI", sans-serif; pointer-events: none; }
+.fh-m2rh-hover img, .fh-m2rh-hover video { display: block; max-width: 250px; max-height: 250px; margin: 0 auto; border-radius: 5px; }
+.fh-m2rh-hover div { overflow: hidden; padding: 2px 3px 0; text-overflow: ellipsis; white-space: nowrap; }
 .fh-m2rh-menu { position: fixed; z-index: 10000; min-width: 220px; max-width: 360px; max-height: 260px; overflow-y: auto; padding: 4px; border: 1px solid rgba(128,128,128,.4); border-radius: 8px; background: var(--comfy-menu-bg, #1f2126); color: var(--input-text, #ddd); box-shadow: 0 10px 30px rgba(0,0,0,.45); font: 12px/1.4 system-ui, "Segoe UI", sans-serif; }
 .fh-m2rh-menu-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 5px; cursor: pointer; }
 .fh-m2rh-menu-row.is-active, .fh-m2rh-menu-row:hover { background: rgba(0,226,187,.16); }
-.fh-m2rh-menu-row img, .fh-m2rh-menu-row i { width: 28px; height: 28px; flex: 0 0 28px; border-radius: 4px; object-fit: cover; line-height: 28px; text-align: center; font-style: normal; }
+.fh-m2rh-menu-row img, .fh-m2rh-menu-row video, .fh-m2rh-menu-row i { width: 28px; height: 28px; flex: 0 0 28px; border-radius: 4px; object-fit: cover; line-height: 28px; text-align: center; font-style: normal; }
 .fh-m2rh-menu-row span { overflow: hidden; opacity: .6; text-overflow: ellipsis; white-space: nowrap; }
 `;
 
@@ -641,6 +809,7 @@ app.registerExtension({
         const style = element("style", "", STYLE);
         document.head.append(style);
         installMentions();
+        installTags();
         // 平台可能在节点已经放到画布上之后才加载本扩展
         for (const node of app.graph?._nodes || []) prepareNode(node);
     },

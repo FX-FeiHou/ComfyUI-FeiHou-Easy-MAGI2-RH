@@ -94,10 +94,10 @@ E2M1 = E2M1 + [-v for v in E2M1]
 
 
 def _qtip_book(codebook: torch.Tensor) -> torch.Tensor:
-    """16384 项的表：下标 = 前一字节的 6 bit + 当前字节 8 bit，内容 = 4 个 bf16 权重（合成一个 int64）。"""
+    """65536 项的表：下标 = 当前字节 + 前一字节 × 256，内容 = 4 个 bf16 权重（合成一个 int64）。"""
     codebook = codebook.float()
-    key = torch.arange(16384, device=codebook.device)
-    before_low, before_high = key >> 12, (key >> 8) & 15
+    key = torch.arange(65536, device=codebook.device)
+    before_low, before_high = (key >> 8) & 3, key >> 12
     low, high = key & 15, (key >> 4) & 15
     first = (before_low << 8) | (before_high << 4) | low
     second = ((before_high & 3) << 8) | (low << 4) | high
@@ -107,10 +107,10 @@ def _qtip_book(codebook: torch.Tensor) -> torch.Tensor:
 def _qtip(p, table, info):
     """每 4 bit 决定 2 个权重，取值还取决于前面 6 bit（10 bit 滑动窗口查 1024 项码表）。"""
     packed = p["weight"]
-    index = packed.to(torch.int32)
-    # 每行第一个字节前面没有数据，窗口从 0 开始
-    index[..., 1:] += ((packed[..., :-1] & 3).to(torch.int32) << 12) + ((packed[..., :-1] >> 4).to(torch.int32) << 8)
-    values = table.index_select(0, index.flatten()).view(BF)
+    index = torch.zeros(*packed.shape, 4, dtype=torch.uint8, device=packed.device)
+    index[..., 0] = packed
+    index[..., 1:, 1] = packed[..., :-1]  # 每行第一个字节前面没有数据，窗口从 0 开始
+    values = table.index_select(0, index.view(torch.int32).flatten()).view(BF)
     scale = p["weight_s_rel"].float() * p["weight_s_channel"].float()[..., None]
     return _scaled(values.view(*packed.shape[:-1], -1), scale)
 
