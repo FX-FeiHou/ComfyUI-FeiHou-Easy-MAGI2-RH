@@ -14,6 +14,7 @@ import torch
 from . import codec, cuda
 
 D, HIDDEN, TILE = 512, 2048, 128
+QTIP = "qtip_tcq_2bit"
 _programs: dict = {}
 
 
@@ -36,6 +37,9 @@ def program(device) -> cuda.Program | None:
 
 def suits(gate_up: codec.Weight, down: codec.Weight, d: int) -> bool:
     """旋转过的格式才适合 int8；没旋转的（NVFP4、BF16 等）有离群值，仍用通用算法。"""
+    for weight in (gate_up, down):
+        if weight.kind == QTIP and weight.parts["weight_s_rel"].dtype != torch.float8_e4m3fn:
+            return False  # 显卡程序只认这一种组缩放
     return gate_up.rotated and down.rotated and d == D
 
 
@@ -43,7 +47,7 @@ class _Unpacker:
     """一个头组的某一层专家矩阵 -> int8 + 每行一个缩放。"""
 
     def __init__(self, program: cuda.Program, weight: codec.Weight):
-        self.program, self.weight, self.qtip = program, weight, weight.kind == "qtip_tcq_2bit"
+        self.program, self.weight, self.qtip = program, weight, weight.kind == QTIP
         if self.qtip:
             book = codec.qtip_codebook(weight.book)
             self.top = book.abs().amax()
@@ -53,6 +57,7 @@ class _Unpacker:
         weight = self.weight.rows(first, last)
         if self.qtip:
             codes, relative, channel = (weight.parts[k].contiguous() for k in ("weight", "weight_s_rel", "weight_s_channel"))
+            channel = channel.float()  # 有的模型文件存成 fp16，显卡程序按 fp32 读
             count, lines, width = *codes.shape[:2], codes.shape[2] * 4
         else:
             values = weight.decode().contiguous()
@@ -114,7 +119,7 @@ def run(program: cuda.Program, job: Job, x: torch.Tensor, probs: torch.Tensor, w
     """x [S, g, 512]、probs [S, g, top_k] -> [S, g, 512]。"""
     S, g, top_k = probs.shape
     device, pairs, tiles, batches = x.device, job.pairs, job.tiles, job.batches
-    inputs = x.reshape(S * g, D).contiguous()
+    inputs = x.reshape(S * g, D).contiguous().bfloat16()
     qx, sx = torch.empty(S * g, D, dtype=torch.int8, device=device), torch.empty(S * g, device=device)
     program.run("rotate_input", (S * g, 1), D // 16, inputs, qx, sx)
     lines = max(sum(t[2] for t in part) for *_, part in batches)
